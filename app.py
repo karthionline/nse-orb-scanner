@@ -1,29 +1,248 @@
 import os
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import pandas as pd
 import psycopg2
+from psycopg2.extras import execute_values
 import plotly.graph_objects as go
 import streamlit as st
+import yfinance as yf
 from dotenv import load_dotenv
 
+from src.universe_builder import build_full_universe
+
 load_dotenv()
+
+IST = ZoneInfo("Asia/Kolkata")
+UNIVERSE_PATH = "data/today_universe.csv"
+
+CREATE_TABLES_SQL = """
+CREATE TABLE IF NOT EXISTS live_state (
+    symbol TEXT PRIMARY KEY,
+    ltp NUMERIC(12, 2),
+    day_open NUMERIC(12, 2),
+    vwap NUMERIC(12, 2),
+    vwap_dist_pct NUMERIC(8, 2),
+    rel_vol NUMERIC(8, 2),
+    atr_5d NUMERIC(10, 2),
+    breadth TEXT,
+    orb5_high NUMERIC(12, 2),
+    orb5_low NUMERIC(12, 2),
+    orb5_signal TEXT,
+    orb15_high NUMERIC(12, 2),
+    orb15_low NUMERIC(12, 2),
+    orb15_signal TEXT,
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS breadth_history (
+    id SERIAL PRIMARY KEY,
+    recorded_at TIMESTAMPTZ NOT NULL,
+    bull_count INT NOT NULL,
+    bear_count INT NOT NULL,
+    neutral_count INT NOT NULL,
+    total_stocks INT NOT NULL,
+    long_5m_count INT NOT NULL,
+    short_5m_count INT NOT NULL,
+    long_15m_count INT NOT NULL,
+    short_15m_count INT NOT NULL
+);
+"""
 
 st.set_page_config(
     page_title="NSE Breadth & ORB Scanner",
     layout="wide",
 )
 
+
 def get_db_url() -> str:
     if "DATABASE_URL" in st.secrets:
         return st.secrets["DATABASE_URL"]
     return os.getenv("DATABASE_URL", "")
 
-@st.cache_data(ttl=4)
+
+def init_db(db_url: str):
+    if not db_url:
+        return
+    with psycopg2.connect(db_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(CREATE_TABLES_SQL)
+        conn.commit()
+
+
+@st.cache_data(ttl=21600, show_spinner="Building Nifty 50 + Next 50 morning baselines...")
+def get_daily_universe(date_key: str) -> pd.DataFrame:
+    # date_key ensures the cache refreshes automatically on a new trading day
+    return build_full_universe(UNIVERSE_PATH)
+
+
+def fetch_and_compute(uni: pd.DataFrame) -> pd.DataFrame:
+    tickers = uni["yf_ticker"].tolist()
+    baseline_map = uni.set_index("yf_ticker").to_dict("index")
+
+    intraday = yf.download(
+        tickers=tickers,
+        period="1d",
+        interval="1m",
+        group_by="ticker",
+        threads=True,
+        progress=False,
+        auto_adjust=True,
+    )
+
+    rows = []
+    for ticker in tickers:
+        try:
+            df = intraday[ticker].dropna()
+            if df.empty:
+                continue
+
+            if df.index.tz is None:
+                df.index = df.index.tz_localize("UTC").tz_convert(IST)
+            else:
+                df.index = df.index.tz_convert(IST)
+
+            typical_price = (df["High"] + df["Low"] + df["Close"]) / 3.0
+            cum_vol = df["Volume"].cumsum()
+            vwap_series = (typical_price * df["Volume"]).cumsum() / cum_vol.replace(0, float("nan"))
+
+            ltp = float(df["Close"].iloc[-1])
+            day_open = float(df["Open"].iloc[0])
+            current_vwap = float(vwap_series.iloc[-1])
+            total_vol = int(df["Volume"].sum())
+
+            if pd.isna(current_vwap) or current_vwap == 0:
+                continue
+
+            vwap_dist_pct = ((ltp - current_vwap) / current_vwap) * 100.0
+            base = baseline_map[ticker]
+            elapsed_mins = max(len(df), 1)
+            expected_vol = base["avg_vol_5d"] * (elapsed_mins / 375.0)
+            rel_vol = round(total_vol / expected_vol, 2) if expected_vol > 0 else 0.0
+
+            is_bull = (ltp > current_vwap) and (ltp > day_open) and (rel_vol >= 1.3)
+            is_bear = (ltp < current_vwap) and (ltp < day_open) and (rel_vol >= 1.3)
+            breadth = "BULL" if is_bull else ("BEAR" if is_bear else "NEUTRAL")
+
+            # 5-Min ORB (09:15 to 09:19 IST)
+            orb5_win = df.between_time("09:15", "09:19")
+            orb5_high = round(float(orb5_win["High"].max()), 2) if not orb5_win.empty else None
+            orb5_low = round(float(orb5_win["Low"].min()), 2) if not orb5_win.empty else None
+            orb5_signal = "NONE"
+            if orb5_high is not None and orb5_low is not None:
+                if ltp > orb5_high and is_bull:
+                    orb5_signal = "LONG_5M"
+                elif ltp < orb5_low and is_bear:
+                    orb5_signal = "SHORT_5M"
+
+            # 15-Min ORB (09:15 to 09:29 IST)
+            orb15_win = df.between_time("09:15", "09:29")
+            orb15_ready = len(orb15_win) >= 15
+            orb15_high = round(float(orb15_win["High"].max()), 2) if orb15_ready else None
+            orb15_low = round(float(orb15_win["Low"].min()), 2) if orb15_ready else None
+            orb15_signal = "PENDING"
+            if orb15_ready:
+                if ltp > orb15_high and is_bull:
+                    orb15_signal = "LONG_15M"
+                elif ltp < orb15_low and is_bear:
+                    orb15_signal = "SHORT_15M"
+                else:
+                    orb15_signal = "NONE"
+
+            rows.append({
+                "symbol": base["symbol"],
+                "ltp": round(ltp, 2),
+                "day_open": round(day_open, 2),
+                "vwap": round(current_vwap, 2),
+                "vwap_dist_pct": round(vwap_dist_pct, 2),
+                "rel_vol": rel_vol,
+                "atr_5d": float(base["atr_5d"]),
+                "breadth": breadth,
+                "orb5_high": orb5_high,
+                "orb5_low": orb5_low,
+                "orb5_signal": orb5_signal,
+                "orb15_high": orb15_high,
+                "orb15_low": orb15_low,
+                "orb15_signal": orb15_signal,
+            })
+        except Exception:
+            continue
+
+    return pd.DataFrame(rows)
+
+
+def upsert_live_state(db_url: str, df: pd.DataFrame, log_history: bool):
+    if df.empty or not db_url:
+        return
+
+    now_ist = datetime.now(IST)
+    records = [
+        (
+            r.symbol, r.ltp, r.day_open, r.vwap, r.vwap_dist_pct, r.rel_vol,
+            r.atr_5d, r.breadth, r.orb5_high, r.orb5_low, r.orb5_signal,
+            r.orb15_high, r.orb15_low, r.orb15_signal, now_ist,
+        )
+        for r in df.itertuples(index=False)
+    ]
+
+    upsert_sql = """
+        INSERT INTO live_state (
+            symbol, ltp, day_open, vwap, vwap_dist_pct, rel_vol, atr_5d,
+            breadth, orb5_high, orb5_low, orb5_signal,
+            orb15_high, orb15_low, orb15_signal, updated_at
+        ) VALUES %s
+        ON CONFLICT (symbol) DO UPDATE SET
+            ltp = EXCLUDED.ltp,
+            day_open = EXCLUDED.day_open,
+            vwap = EXCLUDED.vwap,
+            vwap_dist_pct = EXCLUDED.vwap_dist_pct,
+            rel_vol = EXCLUDED.rel_vol,
+            atr_5d = EXCLUDED.atr_5d,
+            breadth = EXCLUDED.breadth,
+            orb5_high = EXCLUDED.orb5_high,
+            orb5_low = EXCLUDED.orb5_low,
+            orb5_signal = EXCLUDED.orb5_signal,
+            orb15_high = EXCLUDED.orb15_high,
+            orb15_low = EXCLUDED.orb15_low,
+            orb15_signal = EXCLUDED.orb15_signal,
+            updated_at = EXCLUDED.updated_at;
+    """
+
+    with psycopg2.connect(db_url) as conn:
+        with conn.cursor() as cur:
+            execute_values(cur, upsert_sql, records)
+
+            if log_history:
+                bull = int((df["breadth"] == "BULL").sum())
+                bear = int((df["breadth"] == "BEAR").sum())
+                neutral = int((df["breadth"] == "NEUTRAL").sum())
+                l5 = int((df["orb5_signal"] == "LONG_5M").sum())
+                s5 = int((df["orb5_signal"] == "SHORT_5M").sum())
+                l15 = int((df["orb15_signal"] == "LONG_15M").sum())
+                s15 = int((df["orb15_signal"] == "SHORT_15M").sum())
+
+                cur.execute(
+                    """
+                    INSERT INTO breadth_history (
+                        recorded_at, bull_count, bear_count, neutral_count,
+                        total_stocks, long_5m_count, short_5m_count,
+                        long_15m_count, short_15m_count
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (now_ist, bull, bear, neutral, len(df), l5, s5, l15, s15),
+                )
+        conn.commit()
+
+
+@st.cache_data(ttl=10)
 def load_live_state() -> pd.DataFrame:
     db_url = get_db_url()
     if not db_url:
         return pd.DataFrame()
     with psycopg2.connect(db_url) as conn:
         return pd.read_sql("SELECT * FROM live_state ORDER BY rel_vol DESC", conn)
+
 
 @st.cache_data(ttl=15)
 def load_breadth_history() -> pd.DataFrame:
@@ -38,16 +257,66 @@ def load_breadth_history() -> pd.DataFrame:
     with psycopg2.connect(db_url) as conn:
         return pd.read_sql(query, conn)
 
+
+# --- Sidebar Controls ---
+with st.sidebar:
+    st.header("Scanner Controls")
+    live_scan = st.toggle(
+        "Live Market Scan",
+        value=False,
+        help="When ON, pulls live 1-min NSE data via yfinance every 15s and saves to Neon PostgreSQL—no Codespaces needed.",
+    )
+    if st.button("Refresh Universe Baselines"):
+        st.cache_data.clear()
+        st.success("Cache cleared. Will rebuild baselines on next scan.")
+    st.divider()
+    st.caption(
+        "Tip: Toggle **Live Market Scan** ON at 9:15 AM IST and OFF (or close the tab) at 11:15 AM IST."
+    )
+
 st.title("NSE Live Market Breadth & Dual ORB Scanner (5-Min & 15-Min)")
 st.caption("Zero-Broker-Login | Full Nifty 50 + Nifty Next 50 | Neon PostgreSQL")
 
-@st.fragment(run_every=5)
+
+@st.fragment(run_every=15)
 def render_dashboard():
+    db_url = get_db_url()
+    if not db_url:
+        st.error("DATABASE_URL is not configured in Streamlit Secrets or .env.")
+        return
+
+    if live_scan:
+        try:
+            init_db(db_url)
+            today_key = datetime.now(IST).strftime("%Y-%m-%d")
+            uni = get_daily_universe(today_key)
+            now_ist = datetime.now(IST)
+            current_bucket = now_ist.strftime("%Y-%m-%d %H:") + f"{(now_ist.minute // 5) * 5:02d}"
+            last_bucket = st.session_state.get("last_snapshot_bucket")
+            should_log = current_bucket != last_bucket
+
+            fresh_df = fetch_and_compute(uni)
+            if not fresh_df.empty:
+                upsert_live_state(db_url, fresh_df, log_history=should_log)
+                if should_log:
+                    st.session_state["last_snapshot_bucket"] = current_bucket
+                # Clear read cache so dashboard shows the fresh data immediately
+                load_live_state.clear()
+                if should_log:
+                    load_breadth_history.clear()
+                st.sidebar.success(f"Last live fetch: {now_ist.strftime('%H:%M:%S IST')}")
+            else:
+                st.sidebar.warning("No intraday bars returned (market may be closed).")
+        except Exception as e:
+            st.sidebar.error(f"Scan error: {e}")
+    else:
+        st.sidebar.info("Live Scan is OFF (viewing saved Neon data).")
+
     df = load_live_state()
     hist = load_breadth_history()
 
     if df.empty:
-        st.info("Waiting for scanner_engine.py to push live data to Neon PostgreSQL...")
+        st.info("No data in Neon yet. Toggle **Live Market Scan** ON in the left sidebar to start.")
         return
 
     bull_count = int((df["breadth"] == "BULL").sum())
@@ -129,5 +398,6 @@ def render_dashboard():
 
     with tab_all:
         st.dataframe(df.drop(columns=["updated_at"]), use_container_width=True, hide_index=True)
+
 
 render_dashboard()
