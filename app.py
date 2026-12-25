@@ -73,7 +73,6 @@ def init_db(db_url: str):
 
 @st.cache_data(ttl=21600, show_spinner="Building Nifty 50 + Next 50 morning baselines...")
 def get_daily_universe(date_key: str) -> pd.DataFrame:
-    # date_key ensures the cache refreshes automatically on a new trading day
     return build_full_universe(UNIVERSE_PATH)
 
 
@@ -258,6 +257,41 @@ def load_breadth_history() -> pd.DataFrame:
         return pd.read_sql(query, conn)
 
 
+def rank_orb_signals(sub_df: pd.DataFrame, high_col: str, low_col: str) -> pd.DataFrame:
+    if sub_df.empty:
+        return sub_df
+
+    ranked = sub_df.copy()
+
+    # Ensure numeric types from Postgres DECIMAL columns
+    for col in ["ltp", "vwap", "vwap_dist_pct", "rel_vol", "atr_5d", high_col, low_col]:
+        ranked[col] = pd.to_numeric(ranked[col], errors="coerce").fillna(0.0)
+
+    # 1. Relative Volume Score (0–40 pts)
+    rvol_score = (ranked["rel_vol"] / 4.0).clip(0, 1) * 40.0
+
+    # 2. VWAP Extension Sweet Spot (0–25 pts): peaks between 0.3% and 1.5%
+    dist = ranked["vwap_dist_pct"].abs()
+    vwap_score = dist.apply(
+        lambda d: 25.0 if 0.3 <= d <= 1.5 else (max(0.0, 25.0 - (d - 1.5) * 12.0) if d > 1.5 else (d / 0.3) * 25.0)
+    )
+
+    # 3. Volatility / Move Potential (0–20 pts): ATR as % of LTP
+    atr_pct = (ranked["atr_5d"] / ranked["ltp"].replace(0, float("nan"))).fillna(0.0) * 100.0
+    vol_score = (atr_pct / 3.0).clip(0, 1) * 20.0
+
+    # 4. Tight Opening Range vs ATR (0–15 pts): smaller range = more room to run
+    orb_range = (ranked[high_col] - ranked[low_col]).abs()
+    range_ratio = (orb_range / ranked["atr_5d"].replace(0, float("nan"))).fillna(1.0)
+    orb_score = ((1.0 - (range_ratio - 0.15) / 0.65).clip(0, 1)) * 15.0
+
+    ranked["score"] = (rvol_score + vwap_score + vol_score + orb_score).round(1)
+    ranked = ranked.sort_values("score", ascending=False).reset_index(drop=True)
+    ranked.insert(0, "rank", ranked.index + 1)
+
+    return ranked[["rank", "score", "symbol", "ltp", "vwap", "vwap_dist_pct", high_col, low_col, "rel_vol", "atr_5d"]]
+
+
 # --- Sidebar Controls ---
 with st.sidebar:
     st.header("Scanner Controls")
@@ -300,7 +334,6 @@ def render_dashboard():
                 upsert_live_state(db_url, fresh_df, log_history=should_log)
                 if should_log:
                     st.session_state["last_snapshot_bucket"] = current_bucket
-                # Clear read cache so dashboard shows the fresh data immediately
                 load_live_state.clear()
                 if should_log:
                     load_breadth_history.clear()
@@ -371,12 +404,12 @@ def render_dashboard():
         else:
             st.info("Intraday trend chart will populate after the first 5-minute snapshot.")
 
-    # Tabs for 5-Min ORB, 15-Min ORB, and Full Universe
+    # Tabs for Ranked 5-Min ORB, Ranked 15-Min ORB, and Full Universe
     tab_5m, tab_15m, tab_all = st.tabs(["5-Min ORB Signals", "15-Min ORB Signals", "Full Live Universe"])
 
     with tab_5m:
-        l5 = df[df["orb5_signal"] == "LONG_5M"][["symbol", "ltp", "vwap", "vwap_dist_pct", "orb5_high", "orb5_low", "rel_vol", "atr_5d"]]
-        s5 = df[df["orb5_signal"] == "SHORT_5M"][["symbol", "ltp", "vwap", "vwap_dist_pct", "orb5_high", "orb5_low", "rel_vol", "atr_5d"]]
+        l5 = rank_orb_signals(df[df["orb5_signal"] == "LONG_5M"], "orb5_high", "orb5_low")
+        s5 = rank_orb_signals(df[df["orb5_signal"] == "SHORT_5M"], "orb5_high", "orb5_low")
         c_l, c_s = st.columns(2)
         with c_l:
             st.subheader(f"Long 5-Min Breakouts ({len(l5)})")
@@ -386,8 +419,8 @@ def render_dashboard():
             st.dataframe(s5, use_container_width=True, hide_index=True)
 
     with tab_15m:
-        l15 = df[df["orb15_signal"] == "LONG_15M"][["symbol", "ltp", "vwap", "vwap_dist_pct", "orb15_high", "orb15_low", "rel_vol", "atr_5d"]]
-        s15 = df[df["orb15_signal"] == "SHORT_15M"][["symbol", "ltp", "vwap", "vwap_dist_pct", "orb15_high", "orb15_low", "rel_vol", "atr_5d"]]
+        l15 = rank_orb_signals(df[df["orb15_signal"] == "LONG_15M"], "orb15_high", "orb15_low")
+        s15 = rank_orb_signals(df[df["orb15_signal"] == "SHORT_15M"], "orb15_high", "orb15_low")
         c_l, c_s = st.columns(2)
         with c_l:
             st.subheader(f"Long 15-Min Breakouts ({len(l15)})")
